@@ -20,6 +20,9 @@ import json
 import os
 import shutil
 import tempfile
+import threading
+import time
+from collections.abc import Iterator
 from pathlib import Path
 
 from ..app.i18n import tr
@@ -100,6 +103,139 @@ def build_args(engine: str, c: dict) -> list[str]:
     return args + list(c.get("extra_args") or [])
 
 
+def _extract_model(event: dict) -> str | None:
+    payload = event.get("result") if isinstance(event.get("result"), dict) else event
+    model = payload.get("model") or event.get("model")
+    if isinstance(model, str) and 0 < len(model.strip()) <= 120:
+        return model.strip()
+    return None
+
+
+def _agy_delta(event: dict) -> tuple[str, int | None]:
+    if event.get("event") != "step_update":
+        return "", None
+    step = event.get("step_update")
+    if isinstance(step, dict):
+        if step.get("step_type") not in (None, "agent_response"):
+            return "", None
+        delta = step.get("text_delta")
+        step_index = step.get("step_index") if isinstance(step.get("step_index"), int) else None
+    else:
+        delta = event.get("text_delta")
+        step_index = None
+    return (delta if isinstance(delta, str) else ""), step_index
+
+
+def stream_agy(c: dict, prompt: str, cwd: Path, cancel=None, on_model=None, meter=None) -> Iterator[str]:
+    """流式读取 Antigravity CLI（agy）的 stream-json 输出，实时吐出 step_update.text_delta。"""
+    from . import engines
+    exe = path("agy", c)
+    name = SPECS["agy"]["name"]
+    if not exe:
+        raise engines.EngineError(tr("找不到 {name} 命令：{cmd}（先装好并登录）", name=name, cmd=c.get("command") or SPECS["agy"]["commands"][0]))
+    timeout = int(c.get("timeout") or 1200)
+    args = [exe] + build_args("agy", c)
+    if c.get("_chat"):
+        if not prompt.endswith(RESEARCH_PROMPT):
+            prompt += RESEARCH_PROMPT
+    else:
+        prompt += ONLY_READ
+    line_in = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
+    proc = engines._popen(args, cwd)
+    try:
+        proc.stdin.write(line_in)
+        proc.stdin.close()
+    except OSError:
+        pass
+    done = threading.Event()
+    timed_out = threading.Event()
+
+    def watch():
+        deadline = time.monotonic() + timeout
+        while not done.wait(0.2):
+            if cancel is not None and cancel.is_set():
+                if proc.poll() is None:
+                    proc.kill()
+                return
+            if time.monotonic() >= deadline:
+                timed_out.set()
+                if proc.poll() is None:
+                    proc.kill()
+                return
+
+    threading.Thread(target=watch, daemon=True).start()
+    got = False
+    last_step_index = None
+    last_char = ""
+    reported_model = None
+    try:
+        for raw in proc.stdout:
+            if cancel is not None and cancel.is_set():
+                raise engines.Cancelled()
+            try:
+                ev = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            if on_model:
+                model = _extract_model(ev)
+                if model and model != reported_model:
+                    reported_model = model
+                    on_model(model)
+            delta, step_index = _agy_delta(ev)
+            if delta:
+                if got and step_index is not None and last_step_index is not None and step_index != last_step_index and last_char != "\n":
+                    yield "\n\n"
+                got = True
+                if step_index is not None:
+                    last_step_index = step_index
+                last_char = delta[-1]
+                yield delta
+            elif ev.get("event") == "result":
+                res = ev.get("result") if isinstance(ev.get("result"), dict) else {}
+                used = _usage(res.get("usage"), "cache_read_tokens")
+                if meter is not None and used:
+                    meter.add(**used)
+                if res and res.get("status") != "SUCCESS":
+                    raise engines.EngineError(tr("{name} 没有给出结果：{msg}", name=name, msg=str(res.get("error") or res.get("status") or "")))
+                text = str(res.get("response") or "").strip()
+                if not got and text:
+                    got = True
+                    yield text
+                if not got:
+                    raise engines.EngineError(tr("{name} 没有给出结果：{msg}", name=name, msg=""))
+                return
+        if hasattr(proc, "wait"):
+            try:
+                proc.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                pass
+        if cancel is not None and cancel.is_set():
+            raise engines.Cancelled()
+        if timed_out.is_set():
+            raise engines.EngineError(tr("超过 {n} 秒没有结果", n=timeout))
+        err = (proc.stderr.read() or "").strip()[-400:]
+        if not got:
+            detail = err or (tr("退出码 {code}", code=proc.returncode) if proc.returncode not in (0, None) else "")
+            raise engines.EngineError(tr("{name} 没有给出结果：{msg}", name=name, msg=detail))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        if hasattr(proc, "wait"):
+            try:
+                proc.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                pass
+        for pipe in (proc.stdout, proc.stderr):
+            if hasattr(pipe, "close"):
+                try:
+                    pipe.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        done.set()
+
+
 def parse(engine: str, out: str, on_model=None) -> tuple[str, str, dict | None]:
     """CLI 的输出 → (回答, 报错, 给 Meter 的用量)。"""
     from .engines import _json_lines
@@ -112,10 +248,9 @@ def parse(engine: str, out: str, on_model=None) -> tuple[str, str, dict | None]:
             pass
     if on_model:
         for event in reversed(events):
-            payload = event.get("result") if isinstance(event.get("result"), dict) else event
-            model = payload.get("model") or event.get("model")
-            if isinstance(model, str) and 0 < len(model.strip()) <= 120:
-                on_model(model.strip())
+            model = _extract_model(event)
+            if model:
+                on_model(model)
                 break
     if engine == "grok":
         res = next((e for e in reversed(events) if "text" in e or e.get("type") == "error"), None) or {}

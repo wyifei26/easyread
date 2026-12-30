@@ -1,20 +1,40 @@
 """Grok Build / Antigravity / Cursor CLI：参数怎么拼、提示词怎么送进去、输出怎么读（#50）。
 python -m unittest tests.engines.test_agent_cli"""
+import io
 import json
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from easyread.app import config
-from easyread.chat import chat_models, chat_options
-from easyread.engines import agent_cli, engines, usage
+from easyread.chat import chat, chat_models, chat_options
+from easyread.engines import agent_cli, chat_tools, engines, usage
 
 
 class FakeProc:
     returncode = 0
+
+
+class FakeStreamProc:
+    def __init__(self, lines, err="", returncode=0):
+        self.stdin = io.StringIO()
+        self.stdout = iter(lines)
+        self.stderr = io.StringIO(err)
+        self.returncode = returncode
+        self.killed = False
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self):
+        self.killed = True
+
+    def wait(self, timeout=None):
+        return self.returncode
 
 
 class AgentCliTest(unittest.TestCase):
@@ -92,6 +112,72 @@ class AgentCliTest(unittest.TestCase):
         with self.assertRaises(engines.EngineError) as e:
             self.run_cli("agy", out)
         self.assertIn("authentication required", str(e.exception))
+
+    def test_agy_stream_yields_deltas_usage_and_model(self):
+        lines = [json.dumps(e, ensure_ascii=False) + "\n" for e in [
+            {"event": "init", "conversation_id": "c", "model": "gemini-pro"},
+            {"event": "step_update", "step_update": {"step_index": 0, "state": "DONE", "step_type": "user_input"}},
+            {"event": "step_update", "step_update": {"step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_name": "read_file", "text_delta": "ignored"}},
+            {"event": "step_update", "step_update": {"step_index": 2, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "第一段"}},
+            {"event": "step_update", "step_update": {"step_index": 2, "state": "DONE", "step_type": "agent_response", "text_delta": "内容。"}},
+            {"event": "step_update", "step_update": {"step_index": 4, "state": "DONE", "step_type": "agent_response", "text_delta": "补充。"}},
+            {"event": "result", "result": {"status": "SUCCESS", "response": "第一段内容。\n\n补充。",
+                                           "usage": {"input_tokens": 300, "output_tokens": 10, "thinking_tokens": 5, "cache_read_tokens": 200}}},
+        ]]
+        proc = FakeStreamProc(lines)
+        calls, models = [], []
+        meter = usage.Meter("agy")
+        cancel = threading.Event()
+        with mock.patch.object(agent_cli, "path", return_value="X:/bin/agy"), \
+                mock.patch.object(engines, "_popen", side_effect=lambda args, cwd: calls.append((args, cwd)) or proc):
+            pieces = list(agent_cli.stream_agy({"_chat": True, "reasoning_effort": "high"}, "问题", self.dir, cancel, models.append, meter))
+        self.assertEqual(pieces, ["第一段", "内容。", "\n\n", "补充。"])
+        self.assertEqual(models, ["gemini-pro"])
+        self.assertEqual((meter.data["input"], meter.data["cached"], meter.data["output"]), (300, 200, 15))
+        self.assertFalse(cancel.is_set())
+        self.assertIn("--effort", calls[0][0])
+
+    def test_agy_stream_falls_back_to_result_response_without_deltas(self):
+        lines = [json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "整段回答\n"}}, ensure_ascii=False) + "\n"]
+        proc = FakeStreamProc(lines)
+        with mock.patch.object(agent_cli, "path", return_value="X:/bin/agy"), \
+                mock.patch.object(engines, "_popen", return_value=proc):
+            pieces = list(agent_cli.stream_agy({}, "问题", self.dir, threading.Event()))
+        self.assertEqual(pieces, ["整段回答"])
+
+    def test_agy_stream_error_and_cancel(self):
+        err_lines = [json.dumps({"event": "result", "result": {"status": "ERROR", "error": "quota exceeded"}}) + "\n"]
+        with mock.patch.object(agent_cli, "path", return_value="X:/bin/agy"), \
+                mock.patch.object(engines, "_popen", return_value=FakeStreamProc(err_lines)):
+            with self.assertRaises(engines.EngineError) as exc:
+                list(agent_cli.stream_agy({}, "问题", self.dir, threading.Event()))
+        self.assertIn("quota exceeded", str(exc.exception))
+
+        cancel = threading.Event()
+        def slow_lines():
+            yield json.dumps({"event": "step_update", "step_update": {"step_index": 1, "step_type": "agent_response", "text_delta": "半"}}) + "\n"
+            cancel.set()
+            yield json.dumps({"event": "step_update", "step_update": {"step_index": 1, "step_type": "agent_response", "text_delta": "后"}}) + "\n"
+        proc = FakeStreamProc(slow_lines())
+        with mock.patch.object(agent_cli, "path", return_value="X:/bin/agy"), \
+                mock.patch.object(engines, "_popen", return_value=proc):
+            gen = agent_cli.stream_agy({}, "问题", self.dir, cancel)
+            self.assertEqual(next(gen), "半")
+            with self.assertRaises(engines.Cancelled):
+                next(gen)
+
+    def test_chat_stream_routes_agy_for_paper_and_library_scope(self):
+        cfg = config.DEFAULTS | {"engine": "agy", "agy": dict(config.DEFAULTS["agy"])}
+        with mock.patch.object(chat.netcheck, "problem", return_value=None), \
+                mock.patch.object(agent_cli, "stream_agy", side_effect=lambda *a: iter(["片1", "片2"])) as stream:
+            self.assertEqual(list(chat.stream(cfg, "问题", self.dir, threading.Event())), ["片1", "片2"])
+        self.assertTrue(stream.call_args.args[0]["_chat"])
+        self.assertTrue(stream.call_args.args[1].endswith(chat_tools.RESEARCH_PROMPT))
+        self.assertNotIn("_chat", cfg["agy"])
+        with mock.patch.object(chat.netcheck, "problem", return_value=None), \
+                mock.patch.object(agent_cli, "stream_agy", side_effect=lambda *a: iter(["库1", "库2"])) as stream:
+            self.assertEqual(list(chat.stream(cfg, "问题", self.dir, threading.Event(), library_scope=True)), ["库1", "库2"])
+        self.assertTrue(stream.call_args.args[0]["lean"])
 
     # ---------- Cursor CLI ----------
     def test_cursor_prompt_on_stdin_read_only(self):
@@ -174,6 +260,27 @@ class RealProcessTest(unittest.TestCase):
                 mock.patch.object(agent_cli, "build_args", return_value=[str(script), "--mode", "ask"]):
             out = agent_cli.run("cursor", {"timeout": 60}, long_prompt, d)
         self.assertEqual(out, "got:" + long_prompt + agent_cli.ONLY_READ + ":--mode ask")
+
+    def test_agy_stream_round_trip(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        script = d / "fake_agy.py"
+        script.write_text(
+            "import json, sys\n"
+            "sys.stdin.reconfigure(encoding='utf-8')\n"
+            "sys.stdout.reconfigure(encoding='utf-8')\n"
+            "req = json.loads(sys.stdin.readline())\n"
+            "for piece in ('hello ', 'stream'):\n"
+            "    print(json.dumps({'event': 'step_update', 'step_update': {'step_index': 1, 'step_type': 'agent_response', 'text_delta': piece}}), flush=True)\n"
+            "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'hello stream', 'usage': {'input_tokens': 10, 'output_tokens': 2}}}), flush=True)\n",
+            encoding="utf-8",
+        )
+        meter = usage.Meter("agy")
+        with mock.patch.object(agent_cli, "path", return_value=sys.executable), \
+                mock.patch.object(agent_cli, "build_args", return_value=[str(script)]):
+            pieces = list(agent_cli.stream_agy({"timeout": 60, "_chat": True}, "hi", d, threading.Event(), meter=meter))
+        self.assertEqual(pieces, ["hello ", "stream"])
+        self.assertEqual((meter.data["input"], meter.data["output"]), (10, 2))
 
 
 if __name__ == "__main__":

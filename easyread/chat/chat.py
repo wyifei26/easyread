@@ -291,7 +291,10 @@ def stream(ecfg: dict, text: str, cwd: Path, cancel: threading.Event, on_model=N
     try:
         if library_scope and e != "openai":
             ecfg[e]["lean"] = True
-            yield engines.run(ecfg, text, cwd, images, cancel, meter)
+            if e == "agy":
+                yield from engines.agent_cli.stream_agy(ecfg["agy"], text, cwd, cancel, on_model, meter)
+            else:
+                yield engines.run(ecfg, text, cwd, images, cancel, meter)
             return
         if e in engines.CLI_ENGINES:
             text += chat_tools.CODEX_RESEARCH_PROMPT if e == "codex" else chat_tools.RESEARCH_PROMPT
@@ -299,6 +302,9 @@ def stream(ecfg: dict, text: str, cwd: Path, cancel: threading.Event, on_model=N
             yield from _stream_claude(ecfg["claude"], text, cwd, cancel, on_model, meter)
         elif e == "openai":
             yield from openai_api.stream(ecfg["openai"], text, cancel, meter, images=images)
+        elif e == "agy":
+            options = chat_tools.for_chat(ecfg)
+            yield from engines.agent_cli.stream_agy(options["agy"], text, cwd, cancel, on_model, meter)
         else:  # codex 没有逐字输出，整段给；不拉起用户的 MCP 和用不到的功能（见 codex_lean）
             options = chat_tools.for_chat(ecfg)
             if e in engines.agent_cli.ENGINES and on_model:
